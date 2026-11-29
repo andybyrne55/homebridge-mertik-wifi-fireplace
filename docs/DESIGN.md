@@ -117,7 +117,8 @@ Observed flag values: `820A` off (aux on), `821A` igniting, `828A` on + aux on, 
 ### State derivation (from one status frame + short history)
 - `shuttingDown` if bit 7.
 - `igniting` if bit 11.
-- `on` if height ≥ `50` (regardless of guard bit – see 6).
+- `on` if height ≥ `50` (regardless of guard bit – see 6), unless the guard bit has stayed off for 90 s: then the flame
+  went out (29 Nov: blown out, module kept reporting `FF` with flags `820A`) → `off`, and the plugin sends an off.
 - `pilot` (standby) if height < `50` and guard bit on and not igniting/shutting down.
 - `off` if height < `50` and guard bit off and not igniting.
 - `mode`: manual / thermostat / eco from chars 24–28 (first char `1` / `2`).

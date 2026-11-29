@@ -49,6 +49,11 @@ export interface ControllerTiming {
   modeTimeoutMs: number;
   /** After the shutdown bit, how long to wait for the fire to actually report off. */
   offCompleteMs: number;
+  /**
+   * Guard (pilot) flame bit off for this long while the fireplace still reports a flame height = the flame went out
+   * (blown out, flame failure). Turn-down glitches of the guard bit last ~20–30 s.
+   */
+  flameOutMs: number;
 }
 
 export const DEFAULT_CONTROLLER_TIMING: ControllerTiming = {
@@ -72,6 +77,7 @@ export const DEFAULT_CONTROLLER_TIMING: ControllerTiming = {
   leftOnCheckMs: 30_000,
   modeTimeoutMs: 10_000,
   offCompleteMs: 30_000,
+  flameOutMs: 90_000,
 };
 
 type Command =
@@ -169,6 +175,8 @@ export class FireplaceController extends EventEmitter {
   private ffSince?: number;
   private lastFlameByte?: number;
   private lastShutdownAt?: number;
+  /** Since when the guard bit has been off while a flame height is reported (flame-out detection). */
+  private guardOffSince?: number;
   private unreachableSince?: number;
   private everReachable = false;
   private shutOffOnNextStatus = false;
@@ -432,10 +440,12 @@ export class FireplaceController extends EventEmitter {
 
   // ---------------------------------------------------------------- status handling
 
-  private onStatus(s: FireplaceStatus): void {
+  private onStatus(reported: FireplaceStatus): void {
     const prev = this.status;
     const prevDisplay = this.displayHeight;
     const now = Date.now();
+    const s = this.detectFlameOut(reported, now);
+    const flamedOut = s !== reported && prev?.state !== 'off';
     this.status = s;
     this.lastStatusAt = now;
     this.updateDisplayHeight(prev, s, now);
@@ -459,7 +469,11 @@ export class FireplaceController extends EventEmitter {
       this.log.info('Fire confirmed off – shutdown alert cleared');
     }
 
-    if (!this.busy && prev) {
+    if (flamedOut) {
+      this.log.warn(`The flame went out: no pilot flame for ${Math.round(this.timing.flameOutMs / 1000)} s ` +
+        '(wind at the flue or a flame failure). Switching the fireplace off so it is ready to relight.');
+      void this.requestOff();
+    } else if (!this.busy && prev) {
       this.reportHandsetChange(prev, prevDisplay, s);
     }
     // Remember handset changes, but not the unit's small reporting offset (that would make the
@@ -489,6 +503,22 @@ export class FireplaceController extends EventEmitter {
       }
     }
     this.emitUpdate();
+  }
+
+  /**
+   * The fireplace keeps reporting the last flame height after the flame has gone out, with only the guard (pilot)
+   * bit dropping. That bit also drops for ~20–30 s after a turn-down while the fire stays lit, so only a guard bit that
+   * stays off for flameOutMs means the flame is out. Returns the status with state "off" in that case.
+   */
+  private detectFlameOut(s: FireplaceStatus, now: number): FireplaceStatus {
+    if (s.state !== 'on' || s.guardFlame) {
+      this.guardOffSince = undefined;
+      return s;
+    }
+    if (this.guardOffSince === undefined) {
+      this.guardOffSince = now;
+    }
+    return now - this.guardOffSince >= this.timing.flameOutMs ? { ...s, state: 'off' } : s;
   }
 
   /**

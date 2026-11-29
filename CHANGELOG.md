@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented here. This project uses [semantic versioning](https://semver.org).
 
+## [1.0.2]
+
+### Fixed
+- A flame that goes out by itself (blown out by wind, flame failure) was still shown as lit: the fireplace keeps
+  reporting the last flame height and only drops its pilot-flame bit. A pilot-flame bit that stays off for 90 s now
+  counts as out: the tile shows off, the log says so, and the plugin sends an off so the fireplace is ready to relight.
+  (Shorter drops of that bit after turning the flame down are normal and still ignored.)
+
 ## [1.0.1]
 
 ### Changed

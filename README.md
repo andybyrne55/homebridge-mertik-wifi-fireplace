@@ -105,6 +105,7 @@ An invalid setting is reported in the log and its default is used instead. A fir
 | Turn on the child lock | HomeKit and automations can no longer light the fire (from off or from pilot) or change it; off always works. |
 | Use the handset | HomeKit follows within a few seconds and the log says "Changed on handset: …". |
 | Switch on straight after switching off (or after a failed ignition) | Lights straight away, like the handset. If you set `reigniteWait`, it waits that long first (the tile shows on, the log says when, switching off cancels it). |
+| The flame goes out by itself (wind, flame failure) | Within about 90 s the tile shows off, the log says "The flame went out", and the plugin sends an off so the fireplace is ready to relight. |
 
 When the fireplace cannot be reached the tile shows **No Response**. The plugin keeps reconnecting in the
 background.

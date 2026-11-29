@@ -40,6 +40,7 @@ const FAST_CTRL: Partial<ControllerTiming> = {
   leftOnCheckMs: 50,
   modeTimeoutMs: 500,
   offCompleteMs: 800,
+  flameOutMs: 1_500,
 };
 
 const DEFAULT_OPTIONS: ControllerOptions = {
@@ -353,6 +354,22 @@ describe('flame', () => {
     assert.ok(sawGlitch, 'the fake produced the glitch');
     assert.ok(!powers.includes('off'));
     assert.ok(!has(logs, 'Changed on handset: off'));
+  });
+
+  it('detects a flame that went out (guard bit off, height still reported), shows off and switches off', async () => {
+    const { ctrl, fake, logs } = await setup((f) => f.setOn(0xff));
+    fake.flameOut();
+    await sleep(800);
+    assert.equal(ctrl.view.power, 'on', 'not before flameOutMs (could be a turn-down glitch)');
+    await waitUntil(() => has(logs, 'The flame went out'), 3_000, 'flame-out detected');
+    assert.equal(ctrl.view.power, 'off');
+    await waitUntil(() => fake.count('10') >= 1, 2_000, 'off sent');
+    await waitUntil(() => fake.height === 0, 3_000, 'fireplace reset to off');
+    assert.ok(!has(logs, 'Changed on handset: off'));
+    assert.equal(ctrl.view.power, 'off');
+    await sleep(700); // reigniteWait in the fast timing
+    assert.equal(await ctrl.requestOn(), true, 'relights afterwards');
+    assert.equal(ctrl.lastStatus?.state, 'on');
   });
 
   it('compares with a tolerance', async () => {

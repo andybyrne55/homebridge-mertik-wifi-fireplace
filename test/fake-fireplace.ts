@@ -172,6 +172,11 @@ export class FakeFireplace {
     this.applyOff(true);
   }
 
+  /** The flame goes out (blown out): the unit keeps reporting the flame height, only the guard bit drops. */
+  flameOut(): void {
+    this.guard = false;
+  }
+
   // ---------------------------------------------------------------- protocol
 
   private onClient(socket: Socket): void {

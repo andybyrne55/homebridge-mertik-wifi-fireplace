@@ -214,42 +214,48 @@
       "orderable": false,
       "buttonText": "Add fireplace",
       "items": [
-        "fireplaces[].name",
-        "fireplaces[].ip",
         {
-          "type": "fieldset",
-          "title": "HomeKit",
-          "expandable": true,
-          "expanded": false,
+          "type": "div",
           "items": [
-            "fireplaces[].tileType",
-            "fireplaces[].zeroPercent",
-            "fireplaces[].igniteLevel",
-            "fireplaces[].thermostatControl",
-            "fireplaces[].boostSwitch",
-            "fireplaces[].childLockSwitch",
-            "fireplaces[].restoreFlameAfterBoost",
-            "fireplaces[].alertSensor",
-            "fireplaces[].leftOnAlertHours",
-            "fireplaces[].leftOnSwitchOff"
-          ]
-        },
-        {
-          "type": "fieldset",
-          "title": "Advanced",
-          "expandable": true,
-          "expanded": false,
-          "items": [
-            "fireplaces[].port",
-            "fireplaces[].pollInterval",
-            "fireplaces[].commandRetries",
-            "fireplaces[].reigniteWait",
-            "fireplaces[].shutOffAfterConnectionLoss",
-            "fireplaces[].connectionLossMinutes",
-            "fireplaces[].debug"
+            "fireplaces[].name",
+            "fireplaces[].ip",
+            {
+              "type": "fieldset",
+              "title": "HomeKit",
+              "expandable": true,
+              "expanded": false,
+              "items": [
+                "fireplaces[].tileType",
+                "fireplaces[].zeroPercent",
+                "fireplaces[].igniteLevel",
+                "fireplaces[].thermostatControl",
+                "fireplaces[].boostSwitch",
+                "fireplaces[].childLockSwitch",
+                "fireplaces[].restoreFlameAfterBoost",
+                "fireplaces[].alertSensor",
+                "fireplaces[].leftOnAlertHours",
+                "fireplaces[].leftOnSwitchOff"
+              ]
+            },
+            {
+              "type": "fieldset",
+              "title": "Advanced",
+              "expandable": true,
+              "expanded": false,
+              "items": [
+                "fireplaces[].port",
+                "fireplaces[].pollInterval",
+                "fireplaces[].commandRetries",
+                "fireplaces[].reigniteWait",
+                "fireplaces[].shutOffAfterConnectionLoss",
+                "fireplaces[].connectionLossMinutes",
+                "fireplaces[].debug"
+              ]
+            }
           ]
         }
-      ]
+      ],
+      "title": "Fireplaces"
     }
   ]
 }

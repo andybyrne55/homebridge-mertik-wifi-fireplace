@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here. This project uses [semantic versioning](https://semver.org).
 
+## [1.0.3]
+
+### Fixed
+- The settings page did not show the saved settings of a fireplace, and saving it added empty fireplaces to the config. If
+  that happened to you, the log says that an entry was skipped because "ip" is required: remove the extra entries on the
+  settings page.
+
 ## [1.0.2]
 
 ### Fixed

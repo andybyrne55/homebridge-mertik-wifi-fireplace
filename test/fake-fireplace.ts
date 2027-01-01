@@ -43,6 +43,7 @@ export class FakeFireplace {
   target = 260;
   name = 'Dining Room Fire';
   private guardGlitch = false;
+  private ignitions = 0;
 
   // fault injection
   /** Ignore the next N off commands. */
@@ -285,6 +286,7 @@ export class FakeFireplace {
       return;
     }
     this.igniting = true;
+    const ignition = ++this.ignitions;
     this.after(this.t.igniteGuardMs, () => {
       if (!this.igniting) {
         return;
@@ -295,7 +297,7 @@ export class FakeFireplace {
         return;
       }
       const pilot = () => {
-        if (this.shuttingDown) {
+        if (this.shuttingDown || ignition !== this.ignitions) {
           return;
         }
         this.guard = true;
@@ -320,6 +322,7 @@ export class FakeFireplace {
     this.after(this.t.offShutdownDelayMs, () => {
       this.igniting = false;
       this.shuttingDown = true;
+      this.ignitions++; // a real shutdown also ends an ignition that is in its pause
       if (this.shutdownStalls) {
         this.after(this.t.offHeightMs, () => {
           this.shuttingDown = false; // gives up: still lit

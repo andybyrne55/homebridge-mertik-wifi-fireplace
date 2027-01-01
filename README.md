@@ -23,7 +23,7 @@ retried if it did not take effect. If the fire cannot be confirmed off, you get 
 - **The real state in HomeKit**, including changes made with the handset. While a command is running, HomeKit
   shows what you asked for and does not flip back.
 - **Shutdown alert sensor** ("Fire Shutdown Alert", contact or leak sensor) that trips **only** when the fire could not be confirmed off
-  after all retries. It does not trip because the fireplace is merely unreachable while off, and it clears by
+  after all retries. It does not trip because the fireplace is merely unreachable while off. It survives a restart, and clears by
   itself once the fire is confirmed off.
 - **Left-on alert** ("Fire Left On"): a second sensor that trips when the fire has been on continuously for 4 hours (configurable),
   in case it was forgotten or something is wrong. Optionally switches the fire off too.
@@ -40,6 +40,9 @@ retried if it did not take effect. If the fire cannot be confirmed off, you get 
 
 - A Mertik Maxitrol WiFi module already set up on your network (with the Mertik / fireplace app).
 - A **fixed IP address** for the module: set a DHCP reservation on your router.
+  If the address changes after all, enter the new one in the settings: the accessory keeps its room, scenes and automations.
+  To replace a fireplace by a different one that should not take those over, remove the old one from the settings first,
+  restart Homebridge, and then add the new one.
 - Homebridge 1.8 or 2.x, Node.js 22, 24 or 26.
 
 ## Installation
@@ -99,15 +102,17 @@ An invalid setting is reported in the log and its default is used instead. A fir
 | Switch off | Sends off at once, retries until confirmed, raises the alert if it cannot be confirmed. |
 | Set flame 1–100 % while off | Ignites first, then sets the flame. |
 | Set flame 0 % | Off, or pilot only (`zeroPercent`). |
+| Switch off and set a flame level in one scene | Off. The flame level is ignored. |
 | Toggle Boost | Lights or puts out the back row of burners, then restores your flame level. Not available at pilot only (a boost change resets the flame to full). |
 | Set the target temperature while the fire is on (heater tile) | Thermostat mode: the fireplace heats until the room reaches the target, then idles at pilot (tile shows on, not heating), and relights by itself when the room cools. |
-| Set the target temperature while the fire is off | Saved only – the fire stays off. The next time you switch it on, it starts in thermostat mode at that target. |
+| Set the target temperature while the fire is off, or at pilot only | Saved only – the fire stays off. The next time you switch it on, it starts in thermostat mode at that target. |
 | Turn on the child lock | HomeKit and automations can no longer light the fire (from off or from pilot) or change it; off always works. |
 | Use the handset | HomeKit follows within a few seconds and the log says "Changed on handset: …". |
 | Switch on straight after switching off (or after a failed ignition) | Lights straight away, like the handset. If you set `reigniteWait`, it waits that long first (the tile shows on, the log says when, switching off cancels it). |
 | The flame goes out by itself (wind, flame failure) | Within about 90 s the tile shows off, the log says "The flame went out", and the plugin sends an off so the fireplace is ready to relight. |
 
-When the fireplace cannot be reached the tile shows **No Response**. The plugin keeps reconnecting in the
+When the fireplace cannot be reached, the tile and the alert sensors show **No Response** and commands are refused; they
+are not sent later. Only off is still tried for up to about half a minute. The plugin keeps reconnecting in the
 background.
 
 ## Get notified when an alert trips

@@ -47,6 +47,8 @@ export interface FireplaceLink {
   send(data: Buffer, label: string, cancelled?: () => boolean): Promise<boolean>;
   setFastPolling(on: boolean): void;
   requestStatus(): void;
+  /** Drops the connection and sets up a new one, so that nothing that was sent on it can still arrive. */
+  reset(reason: string): void;
   on(event: 'status', listener: (status: FireplaceStatus) => void): this;
   on(event: 'reachable', listener: (reachable: boolean) => void): this;
 }
@@ -71,6 +73,7 @@ export class Connection extends EventEmitter implements FireplaceLink {
   private lastFrameAt = 0;
   private lastStatusAt = 0;
   private _reachable = false;
+  private lastCommand?: string;
 
   constructor(
     private readonly host: string,
@@ -100,7 +103,14 @@ export class Connection extends EventEmitter implements FireplaceLink {
     this.stopped = true;
     clearInterval(this.watchdogTimer);
     clearTimeout(this.reconnectTimer);
-    this.teardown();
+    // Only an off may still arrive after the plugin has stopped.
+    this.teardown(this.lastCommand === 'off');
+  }
+
+  reset(reason: string): void {
+    if (!this.stopped && this.connected) {
+      this.reconnectNow(reason);
+    }
   }
 
   setFastPolling(on: boolean): void {
@@ -169,6 +179,7 @@ export class Connection extends EventEmitter implements FireplaceLink {
       return false;
     }
     if (label) {
+      this.lastCommand = label;
       this.log.debug(`send ${label}: ${data.toString('hex')}`);
     }
     try {
@@ -216,7 +227,6 @@ export class Connection extends EventEmitter implements FireplaceLink {
         this.connected = true;
         this.connectedAt = Date.now();
         this.misses = 0;
-        this.backoffMs = this.timing.backoffMinMs;
         this.splitter.reset();
         this.log.debug(`connected to ${this.host}:${this.port}`);
         settle(true);
@@ -249,7 +259,12 @@ export class Connection extends EventEmitter implements FireplaceLink {
     return attempt;
   }
 
-  private teardown(): void {
+  /**
+   * The operating system keeps resending what was written to a closed socket, for a minute or more. After a WiFi dropout an
+   * ignite could so light the fire long after it was given up. A reset throws that away.
+   */
+  private teardown(finishSending = false): void {
+    const wasConnected = this.connected;
     clearTimeout(this.pollTimer);
     clearTimeout(this.responseTimer);
     this.pollTimer = undefined;
@@ -261,7 +276,11 @@ export class Connection extends EventEmitter implements FireplaceLink {
     if (socket) {
       socket.removeAllListeners('data');
       socket.on('error', () => undefined);
-      socket.destroy();
+      if (wasConnected && !finishSending) {
+        socket.resetAndDestroy();
+      } else {
+        socket.destroy();
+      }
     }
   }
 
@@ -318,6 +337,8 @@ export class Connection extends EventEmitter implements FireplaceLink {
       }
       if (parsed.type === 'status') {
         this.lastStatusAt = this.lastFrameAt;
+        // Not on connecting: a module that accepts and hangs up again must be tried ever more slowly.
+        this.backoffMs = this.timing.backoffMinMs;
         this.log.debug(`status ${payload}`);
         this.setReachable(true);
         this.safeEmit('status', parsed.status);

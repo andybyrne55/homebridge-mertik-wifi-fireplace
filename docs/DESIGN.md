@@ -152,6 +152,11 @@ test/
 
 ### controller.ts
 - Serial command queue. `off` clears the queue and runs next. Newer flame targets replace queued older ones.
+- Nothing may light the fire late (1.0.4). When a command is given up, the connection is reset (RST, not FIN): the kernel would
+  otherwise keep resending the bytes for a minute or more after a WiFi dropout. Waiting commands are given up when the fireplace
+  becomes unreachable, when the off before them fails, and after 45 s. A flame level within 1 s after an off is the same scene.
+- Proof of off (1.0.4): a raw frame with state `off`. For 90 s after an ignition began only a shutdown bit or 30 s of nothing
+  but off frames count, because of the pause in item 14.
 - No fixed debounce delay before sending. Coalesce slider drags with a 400 ms trailing debounce (flame only).
 - Every command = send → verify from status → retry → result:
   - off: success when shuttingDown seen or state `off`; check every 2 s; resend after 6 s; up to
@@ -181,8 +186,12 @@ One accessory per configured fireplace.
 - While a command is pending, HomeKit shows the target, not a stale reading (no flip-back).
 - `Switch` "Aux" (if `auxSwitch`): second burner row.
 - Alert sensor (if `alertSensor` ≠ `none`): `ContactSensor` (default) or `LeakSensor`. Trips ONLY on
-  `shutdownFailed`. Clears when the fire is confirmed off. Never trips for mere unreachability.
+  `shutdownFailed`: off could not be confirmed and the fire may be lit (it was when last heard of, an ignite was sent since,
+  or nothing is known). That and a raised alert are kept in the accessory context. Clears when the fire is confirmed off.
 - `StatusFault` on the main service when unreachable.
+- Unreachable (since 1.0.4): the main service and the alert sensors say "No Response" (a raised alert stays), and commands are
+  refused with a HAP error instead of being queued. Off is refused too, but still tried `commandRetries` times.
+- The accessory UUID comes from the first address. A new address or name is matched to the cached accessory by the other one.
 
 ## 6. Configuration (`config.schema.json`, all with defaults)
 

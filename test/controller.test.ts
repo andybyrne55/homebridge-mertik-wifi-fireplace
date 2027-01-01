@@ -1,9 +1,10 @@
 import { strict as assert } from 'node:assert';
 import { EventEmitter } from 'node:events';
+import { createServer, type AddressInfo } from 'node:net';
 import { after, afterEach, describe, it } from 'node:test';
 
 import { Connection, type ConnectionTiming, type FireplaceLink } from '../src/connection.js';
-import { FireplaceController, type ControllerOptions, type ControllerTiming, type FireplaceView } from '../src/controller.js';
+import { FireplaceController, type ControllerMemory, type ControllerOptions, type ControllerTiming, type FireplaceView } from '../src/controller.js';
 import { FireplaceLogger, type LogSink } from '../src/logger.js';
 import { byteToPercent, percentToByte } from '../src/protocol/flame.js';
 import { FakeFireplace } from './fake-fireplace.js';
@@ -41,6 +42,9 @@ const FAST_CTRL: Partial<ControllerTiming> = {
   modeTimeoutMs: 500,
   offCompleteMs: 800,
   flameOutMs: 1_500,
+  commandMaxAgeMs: 4_000,
+  sameSceneMs: 100,
+  ignitionPauseMs: 900,
 };
 
 const DEFAULT_OPTIONS: ControllerOptions = {
@@ -713,6 +717,10 @@ class SlowLink extends EventEmitter implements FireplaceLink {
   requestStatus(): void {
     this.inner.requestStatus();
   }
+
+  reset(reason: string): void {
+    this.inner.reset(reason);
+  }
 }
 
 describe('off is never held up', () => {
@@ -756,5 +764,281 @@ describe('off is never held up', () => {
     const t0 = Date.now();
     assert.equal(await ctrl.requestOff(), false);
     assert.ok(Date.now() - t0 < 2 * (300 + 800), `took ${Date.now() - t0} ms`);
+  });
+});
+
+describe('nothing lights the fire late or by surprise', () => {
+  it('a connection is reset, not just closed, when a command is given up', async () => {
+    const { ctrl, conn, fake } = await setup((f) => {
+      f.ignoreIgnite = 9;
+    });
+    const resets: string[] = [];
+    const reset = conn.reset.bind(conn);
+    conn.reset = (reason) => {
+      resets.push(reason);
+      reset(reason);
+    };
+    const [client] = fake.clients;
+    const ended = new Promise<string>((resolve) => {
+      client.once('error', (err: NodeJS.ErrnoException) => resolve(err.code ?? 'error'));
+      client.once('end', () => resolve('closed politely'));
+    });
+    assert.equal(await ctrl.requestOn(), false);
+    assert.deepEqual(resets, ['on was given up']);
+    assert.equal(await ended, 'ECONNRESET');
+    await waitUntil(() => fake.clients.size > 0, 2_000, 'connected again');
+    assert.equal(ctrl.view.power, 'off');
+  });
+
+  it('a flame level in the same scene as off does not light it, in either order', async () => {
+    for (const lit of [false, true]) {
+      for (const flameFirst of [false, true]) {
+        const { ctrl, fake } = await setup((f) => {
+          if (lit) {
+            f.setOn();
+          }
+        });
+        if (flameFirst) {
+          void ctrl.requestFlame(0xc0);
+        }
+        const off = ctrl.requestOff();
+        if (!flameFirst) {
+          assert.equal(await ctrl.requestFlame(0xc0), true);
+        }
+        assert.equal(await off, true);
+        await sleep(700);
+        assert.equal(fake.count('1A'), 0);
+        assert.equal(fake.lit, false, `lit ${lit}, flame first ${flameFirst}`);
+      }
+    }
+  });
+
+  it('a scene with off and a flame level does not light it during an ignition either', async () => {
+    for (const wait of [20, 200, 380]) {
+      const { ctrl, fake } = await setup();
+      void ctrl.requestOn();
+      await waitUntil(() => fake.count('1A') > 0, 1_000, 'ignite');
+      await sleep(wait);
+      const off = ctrl.requestOff();
+      assert.equal(await ctrl.requestFlame(0xc0), true);
+      assert.equal(await off, true);
+      await sleep(900);
+      assert.equal(fake.count('1A'), 1, `after ${wait} ms`);
+      assert.equal(fake.lit, false);
+    }
+  });
+
+  it('on straight after an off that stopped an ignition is a new request', async () => {
+    const { ctrl, fake } = await setup();
+    void ctrl.requestOn();
+    await waitUntil(() => fake.count('1A') > 0, 1_000, 'ignite');
+    void ctrl.requestOff();
+    assert.equal(await ctrl.requestOn(), true);
+    assert.equal(fake.lit, true);
+  });
+
+  it('what waits for the fire to light is not too late', async () => {
+    const { ctrl, fake } = await setup(undefined, {}, {}, { commandMaxAgeMs: 300 });
+    await ctrl.requestThermostat(25);
+    assert.equal(await ctrl.requestOn(), true);
+    assert.equal(fake.mode, '1002');
+  });
+
+  it('a flame level set while off is still running is refused; set after it, it lights the fire', async () => {
+    const { ctrl, fake } = await setup((f) => f.setOn());
+    const off = ctrl.requestOff();
+    await sleep(150);
+    const failures = ctrl.failures;
+    assert.equal(await ctrl.requestFlame(0xc0), false);
+    assert.equal(ctrl.failures, failures + 1);
+    assert.equal(await off, true);
+    await sleep(150);
+    assert.equal(await ctrl.requestFlame(0xc0), true);
+    assert.equal(fake.lit, true);
+  });
+
+  it('an on that waited for an off that failed is given up', async () => {
+    const { ctrl, fake } = await setup((f) => {
+      f.setOn(0xc0);
+      f.ignoreOff = 99;
+    });
+    const off = ctrl.requestOff();
+    const on = ctrl.requestOn();
+    assert.equal(await off, false);
+    assert.equal(await on, false);
+    await sleep(300);
+    assert.equal(fake.count('1A'), 0);
+  });
+
+  it('what is waiting is given up when the fireplace becomes unreachable, and not sent when it returns', async () => {
+    const { ctrl, fake, conn } = await setup();
+    const { port } = fake;
+    await fake.goOffline();
+    const off = ctrl.requestOff();
+    const on = ctrl.requestOn();
+    assert.equal(await on, false);
+    await off;
+    await fake.start(port);
+    await waitUntil(() => conn.reachable, 3_000, 'back');
+    await sleep(500);
+    assert.equal(fake.count('1A'), 0);
+    assert.equal(ctrl.view.power, 'off');
+  });
+
+  it('a command that had to wait too long is given up', async () => {
+    const { ctrl, fake } = await setup((f) => {
+      f.setOn();
+      f.shutdownStalls = true;
+    }, {}, {}, { commandMaxAgeMs: 100 });
+    const off = ctrl.requestOff();
+    const on = ctrl.requestOn();
+    await sleep(200);
+    fake.shutdownStalls = false;
+    assert.equal(await off, true);
+    assert.equal(await on, false);
+    assert.equal(fake.count('1A'), 0);
+  });
+
+  it('cancelWaiting drops an on that still waits, but not one that has begun', async () => {
+    const { ctrl, fake } = await setup((f) => f.setOn());
+    assert.equal(await ctrl.requestOff(), true);
+    const waiting = ctrl.requestOn(); // reigniteLockoutMs
+    await sleep(100);
+    ctrl.cancelWaiting();
+    assert.equal(await waiting, false);
+    await sleep(800);
+    assert.equal(fake.count('1A'), 0);
+    const begun = ctrl.requestOn();
+    await waitUntil(() => fake.count('1A') > 0, 1_000, 'ignite');
+    ctrl.cancelWaiting();
+    assert.equal(await begun, true);
+  });
+
+  it('a target temperature does not relight the burner from pilot only', async () => {
+    const { ctrl, fake } = await setup((f) => f.setOn());
+    void ctrl.requestThermostat(30);
+    assert.equal(await ctrl.requestStandby(), true); // one scene
+    assert.equal(await ctrl.requestThermostat(30), true);
+    await sleep(500);
+    assert.equal(fake.lit, false);
+    assert.equal(ctrl.view.power, 'pilot');
+    assert.equal(ctrl.view.targetTemperature, 30);
+  });
+});
+
+describe('off is only believed with proof', () => {
+  it('not in the pause of an ignition: it is sent again when the fire lights after all', async () => {
+    const { ctrl, fake } = await setup((f) => {
+      f.ignitionGapMs = 700;
+    });
+    void ctrl.requestOn();
+    await waitUntil(() => fake.count('1A') > 0 && !fake.igniting, 2_000, 'pause');
+    await sleep(100);
+    fake.ignoreOff = 2;
+    assert.equal(await ctrl.requestOff(), true);
+    await sleep(1_000);
+    assert.equal(fake.lit, false);
+    assert.equal(fake.guard, false);
+    assert.ok(fake.count('10') >= 3);
+  });
+
+  it('a failed ignition ends in a confirmed off, without an alert', async () => {
+    const { ctrl } = await setup((f) => {
+      f.igniteFails = true;
+    });
+    void ctrl.requestOn();
+    await sleep(500);
+    assert.equal(await ctrl.requestOff(), true);
+    assert.equal(ctrl.view.alert, false);
+  });
+
+  it('a flame that seems to have gone out does not clear the alert', async () => {
+    const { ctrl, fake, logs } = await setup((f) => {
+      f.setOn();
+      f.ignoreOff = 99;
+    });
+    assert.equal(await ctrl.requestOff(), false);
+    assert.equal(ctrl.view.alert, true);
+    fake.flameOut();
+    await waitUntil(() => has(logs, 'The flame went out'), 4_000, 'flame-out');
+    await sleep(1_500);
+    assert.equal(ctrl.view.alert, true);
+    assert.ok(!has(logs, 'alert cleared'));
+  });
+
+  it('raises the alert when the connection was lost right after an ignite', async () => {
+    const { ctrl, fake } = await setup();
+    void ctrl.requestOn();
+    await waitUntil(() => fake.count('1A') > 0, 1_000, 'ignite');
+    await fake.goOffline();
+    const start = Date.now();
+    assert.equal(await ctrl.requestOff(), false);
+    assert.ok(Date.now() - start < 1_700, 'not after waiting for proof on a dead connection');
+    assert.equal(ctrl.view.alert, true);
+  });
+
+  it('is careful after a restart in the middle of an ignition', async () => {
+    const { conn, ctrl, fake } = await setup((f) => {
+      f.ignitionGapMs = 700;
+    });
+    void ctrl.requestOn();
+    await waitUntil(() => fake.count('1A') > 0 && !fake.igniting, 2_000, 'pause');
+    ctrl.stop();
+    const next = new FireplaceController(conn, new FireplaceLogger({ info: () => 0, warn: () => 0, error: () => 0, debug: () => 0 }, 'R', false),
+      DEFAULT_OPTIONS, FAST_CTRL, { mayBeLit: true });
+    rigs.push({ fake, conn, ctrl: next, logs: [], views: [] });
+    await waitUntil(() => next.lastStatus !== undefined, 1_000, 'status');
+    fake.ignoreOff = 1;
+    assert.equal(await next.requestOff(), true);
+    await sleep(900);
+    assert.equal(fake.lit, false);
+    assert.equal(fake.guard, false);
+  });
+
+  it('remembers across a restart whether the fire may be lit, and a raised alert', async () => {
+    const offline = async (memory: ControllerMemory) => {
+      const { conn, ctrl, fake } = await setup((f) => f.setOn());
+      await fake.goOffline();
+      const lines: string[] = [];
+      const sink: LogSink = { info: (m) => lines.push(m), warn: (m) => lines.push(m), error: (m) => lines.push(m), debug: () => undefined };
+      const next = new FireplaceController(conn, new FireplaceLogger(sink, 'R', false), DEFAULT_OPTIONS, FAST_CTRL, memory);
+      rigs.push({ fake, conn, ctrl: next, logs: lines, views: [] });
+      ctrl.stop();
+      return next;
+    };
+    assert.equal((await offline({ mayBeLit: true, alert: true })).view.alert, true);
+    const lit = await offline({ mayBeLit: true });
+    assert.equal(lit.view.alert, false);
+    await lit.requestOff();
+    assert.equal(lit.view.alert, true);
+    const off = await offline({ mayBeLit: false });
+    await off.requestOff();
+    assert.equal(off.view.alert, false, 'it was off when last heard of');
+    const remembered: ControllerMemory[] = [];
+    const { ctrl, fake } = await setup();
+    ctrl.on('memory', (m: ControllerMemory) => remembered.push(m));
+    void ctrl.requestOn();
+    await waitUntil(() => fake.count('1A') > 0, 1_000, 'ignite');
+    assert.deepEqual(remembered[0], { mayBeLit: true, alert: false });
+    await ctrl.requestOff();
+    assert.deepEqual(remembered.at(-1), { mayBeLit: false, alert: false });
+  });
+});
+
+describe('reconnecting', () => {
+  it('a module that accepts and hangs up again is tried ever more slowly', async () => {
+    let connections = 0;
+    const server = createServer((socket) => {
+      connections++;
+      socket.destroy();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const log = new FireplaceLogger({ info: () => 0, warn: () => 0, error: () => 0, debug: () => 0 }, 'B', false);
+    const conn = new Connection('127.0.0.1', (server.address() as AddressInfo).port, log, { ...FAST_CONN, backoffMinMs: 20, backoffMaxMs: 5_000 });
+    conn.start();
+    await sleep(1_200);
+    conn.stop();
+    server.close();
+    assert.ok(connections >= 4 && connections <= 7, String(connections));
   });
 });

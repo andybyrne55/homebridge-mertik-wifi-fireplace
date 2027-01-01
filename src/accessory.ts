@@ -8,13 +8,16 @@ import type { Characteristic, CharacteristicValue, PlatformAccessory, Service, W
 
 import type { FireplaceConfig } from './config.js';
 import { Connection } from './connection.js';
-import { clampTarget, FireplaceController, TARGET_MAX, TARGET_MIN, type FireplaceView } from './controller.js';
+import { clampTarget, FireplaceController, TARGET_MAX, TARGET_MIN, type ControllerMemory, type FireplaceView } from './controller.js';
 import { FireplaceLogger, type LogSink } from './logger.js';
 import type { MertikWifiFireplacePlatform } from './platform.js';
 import { percentToByte } from './protocol/flame.js';
 import { PLUGIN_VERSION } from './settings.js';
 
 type CharacteristicType = WithUUID<new () => Characteristic>;
+
+/** How long HomeKit waits to hear whether a command worked. Homebridge warns about a plugin that needs more than 3 seconds. */
+const ANSWER_MS = 2_800;
 
 export class FireplaceAccessory {
   readonly controller: FireplaceController;
@@ -50,7 +53,11 @@ export class FireplaceAccessory {
       connectionLossMinutes: config.connectionLossMinutes,
       leftOnAlertMs: config.leftOnAlertHours * 3_600_000,
       leftOnSwitchOff: config.leftOnSwitchOff,
-    }, { reigniteLockoutMs: config.reigniteWait * 1000 });
+    }, { reigniteLockoutMs: config.reigniteWait * 1000 }, accessory.context as ControllerMemory);
+    this.controller.on('memory', (memory: ControllerMemory) => {
+      Object.assign(accessory.context, memory);
+      platform.api.updatePlatformAccessories([accessory]);
+    });
 
     accessory.getService(S.AccessoryInformation)!
       .setCharacteristic(C.Manufacturer, 'Mertik Maxitrol')
@@ -75,11 +82,11 @@ export class FireplaceAccessory {
       .onGet(() => this.read((v) => (v.power === 'off' ? C.Active.INACTIVE : C.Active.ACTIVE)))
       .onSet((value) => this.write('Active', () => {
         this.checkLock(value === C.Active.ACTIVE && this.controller.view.power !== 'on', 'switching the fire on');
-        if (value === C.Active.ACTIVE) {
-          void this.controller.requestOn();
-        } else {
-          void this.controller.requestOff();
+        if (value !== C.Active.ACTIVE) {
+          return this.requestOff();
         }
+        this.checkReachable();
+        return this.controller.requestOn();
       }));
 
     this.main.getCharacteristic(C.RotationSpeed)
@@ -87,7 +94,7 @@ export class FireplaceAccessory {
       .onGet(() => this.read((v) => v.flamePercent))
       .onSet((value) => this.write('RotationSpeed', () => {
         this.checkLock(Number(value) > 0, 'changing the flame');
-        this.setFlamePercent(value);
+        return this.setFlamePercent(value);
       }));
 
     if (heater) {
@@ -104,13 +111,16 @@ export class FireplaceAccessory {
       if (config.thermostatControl) {
         // Setting a target temperature puts the fire in thermostat mode; moving the flame slider returns to manual.
         // Value first, then limits: the HAP default (0) is below the 5 °C minimum and would log a warning.
-        this.main.getCharacteristic(C.HeatingThresholdTemperature).updateValue(clampTarget(20));
+        if (!(Number(this.main.getCharacteristic(C.HeatingThresholdTemperature).value) >= TARGET_MIN)) {
+          this.main.getCharacteristic(C.HeatingThresholdTemperature).updateValue(TARGET_MIN);
+        }
         this.main.getCharacteristic(C.HeatingThresholdTemperature)
           .setProps({ minValue: TARGET_MIN, maxValue: TARGET_MAX, minStep: 0.5 })
-          .onGet(() => this.read((v) => clampTarget(v.targetTemperature ?? 20)))
+          .onGet(() => this.read((v) => (v.targetTemperature === undefined ? undefined : clampTarget(v.targetTemperature))))
           .onSet((value) => this.write('HeatingThresholdTemperature', () => {
             this.checkLock(true, 'changing the thermostat');
-            void this.controller.requestThermostat(Number(value));
+            this.checkReachable();
+            return this.controller.requestThermostat(Number(value));
           }));
       } else if (this.main.testCharacteristic(C.HeatingThresholdTemperature)) {
         this.main.removeCharacteristic(this.main.getCharacteristic(C.HeatingThresholdTemperature));
@@ -123,12 +133,13 @@ export class FireplaceAccessory {
       .onGet(() => this.read((v) => v.aux))
       .onSet((value) => this.write('Boost', () => {
         this.checkLock(true, 'switching boost');
+        this.checkReachable();
         if (this.controller.isManualStandby()) {
           this.log.warn('Boost ignored at pilot only: a boost change resets the flame to full and could relight the burner');
           this.refreshSoon();
           throw new this.platform.api.hap.HapStatusError(this.platform.api.hap.HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE);
         }
-        void this.controller.requestAux(value === true);
+        return this.controller.requestAux(value === true);
       }));
 
     // ---- shutdown alert sensor (trips only on a confirmed shutdown failure)
@@ -138,9 +149,9 @@ export class FireplaceAccessory {
     const leak = this.optionalService(S.LeakSensor, 'alert', wantLeak, `${config.name} Shutdown Alert`);
     this.alertService = contact ?? leak;
     contact?.getCharacteristic(C.ContactSensorState)
-      .onGet(() => (this.controller.view.alert ? C.ContactSensorState.CONTACT_NOT_DETECTED : C.ContactSensorState.CONTACT_DETECTED));
+      .onGet(() => (this.readAlert((v) => v.alert) ? C.ContactSensorState.CONTACT_NOT_DETECTED : C.ContactSensorState.CONTACT_DETECTED));
     leak?.getCharacteristic(C.LeakDetected)
-      .onGet(() => (this.controller.view.alert ? C.LeakDetected.LEAK_DETECTED : C.LeakDetected.LEAK_NOT_DETECTED));
+      .onGet(() => (this.readAlert((v) => v.alert) ? C.LeakDetected.LEAK_DETECTED : C.LeakDetected.LEAK_NOT_DETECTED));
 
     // ---- remove the eco switch that pre-release builds had
     this.optionalService(S.Switch, 'eco', false, `${config.name} Eco`);
@@ -151,9 +162,9 @@ export class FireplaceAccessory {
     const leftOnLeak = this.optionalService(S.LeakSensor, 'leftOn', wantLeak && wantLeftOn, `${config.name} Left On`);
     this.leftOnService = leftOnContact ?? leftOnLeak;
     leftOnContact?.getCharacteristic(C.ContactSensorState)
-      .onGet(() => (this.controller.view.leftOnAlert ? C.ContactSensorState.CONTACT_NOT_DETECTED : C.ContactSensorState.CONTACT_DETECTED));
+      .onGet(() => (this.readAlert((v) => v.leftOnAlert) ? C.ContactSensorState.CONTACT_NOT_DETECTED : C.ContactSensorState.CONTACT_DETECTED));
     leftOnLeak?.getCharacteristic(C.LeakDetected)
-      .onGet(() => (this.controller.view.leftOnAlert ? C.LeakDetected.LEAK_DETECTED : C.LeakDetected.LEAK_NOT_DETECTED));
+      .onGet(() => (this.readAlert((v) => v.leftOnAlert) ? C.LeakDetected.LEAK_DETECTED : C.LeakDetected.LEAK_NOT_DETECTED));
 
     // ---- child lock: blocks HomeKit from lighting the fire or changing it; off always works
     this.lockService = this.optionalService(S.Switch, 'childLock', config.childLockSwitch, `${config.name} Child Lock`);
@@ -163,6 +174,9 @@ export class FireplaceAccessory {
         this.accessory.context.childLock = value === true;
         this.platform.api.updatePlatformAccessories([this.accessory]);
         this.log.info(`Child lock ${value === true ? 'on' : 'off'}`);
+        if (value === true) {
+          this.controller.cancelWaiting();
+        }
       }));
 
     this.controller.on('update', (view: FireplaceView) => this.refresh(view));
@@ -179,17 +193,34 @@ export class FireplaceAccessory {
 
   // ---------------------------------------------------------------- HomeKit -> controller
 
-  private setFlamePercent(value: CharacteristicValue): void {
+  private setFlamePercent(value: CharacteristicValue): Promise<boolean> {
     const pct = Number(value);
     if (!Number.isFinite(pct) || pct <= 0) {
-      if (this.config.zeroPercent === 'pilot') {
-        void this.controller.requestStandby();
-      } else {
-        void this.controller.requestOff();
+      if (this.config.zeroPercent !== 'pilot') {
+        return this.requestOff();
       }
-      return;
+      this.checkReachable();
+      return this.controller.requestStandby();
     }
-    void this.controller.requestFlame(percentToByte(pct));
+    this.checkReachable();
+    return this.controller.requestFlame(percentToByte(pct));
+  }
+
+  /** Off is always tried, but HomeKit must not show it as done while the fireplace cannot be reached. */
+  private requestOff(): Promise<boolean> {
+    const done = this.controller.requestOff();
+    this.checkReachable();
+    return done;
+  }
+
+  private checkReachable(): void {
+    if (!this.controller.view.reachable) {
+      throw this.notReachable();
+    }
+  }
+
+  private notReachable(): Error {
+    return new this.platform.api.hap.HapStatusError(this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
   }
 
   private get locked(): boolean {
@@ -209,25 +240,49 @@ export class FireplaceAccessory {
     setTimeout(() => this.refresh(this.controller.view, true), 50);
   }
 
-  private write(what: string, fn: () => void): void {
+  /**
+   * Tells HomeKit that a command failed, if that is clear in time. Lighting and switching off take longer than HomeKit waits:
+   * their outcome follows as an update, which shows the real state again if it failed (and the shutdown alert).
+   */
+  private async write(what: string, fn: () => Promise<boolean> | void): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
     try {
-      fn();
+      const failures = this.controller.failures;
+      const result = fn();
+      if (result) {
+        const slow = new Promise<true>((resolve) => {
+          timer = setTimeout(() => resolve(true), ANSWER_MS);
+        });
+        if (!await Promise.race([result, slow]) && this.controller.failures > failures) {
+          throw this.notReachable();
+        }
+      }
     } catch (err) {
       if (err instanceof this.platform.api.hap.HapStatusError) {
         throw err;
       }
       this.log.error(`Internal error handling ${what}: ${String(err)}`);
+      throw this.notReachable();
+    } finally {
+      clearTimeout(timer);
     }
   }
 
   // ---------------------------------------------------------------- controller -> HomeKit
 
-  private read<T extends CharacteristicValue>(fn: (view: FireplaceView) => T): T {
-    const view = this.controller.view;
-    if (!view.reachable && !view.busy) {
-      throw new this.platform.api.hap.HapStatusError(this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  /** Never makes up a value: what is not known is shown as not responding. */
+  private read<T extends CharacteristicValue>(fn: (view: FireplaceView) => T | undefined): T {
+    const { view } = this.controller;
+    const value = view.reachable ? fn(view) : undefined;
+    if (value === undefined) {
+      throw this.notReachable();
     }
-    return fn(view);
+    return value;
+  }
+
+  /** An alert stays until it is known to be over. "No alert" is only true while the fireplace can be reached. */
+  private readAlert(fn: (view: FireplaceView) => boolean): boolean {
+    return fn(this.controller.view) || this.read(fn);
   }
 
   private heaterState(v: FireplaceView): number {
@@ -238,59 +293,62 @@ export class FireplaceAccessory {
     return v.heating ? C.HEATING : C.IDLE;
   }
 
-  private temperature(v: FireplaceView): number {
-    const t = v.roomTemperature;
-    return t === undefined || !Number.isFinite(t) ? 0 : Math.max(0, Math.min(100, t));
+  private temperature({ roomTemperature: t }: FireplaceView): number | undefined {
+    return t === undefined || !Number.isFinite(t) ? undefined : Math.max(0, Math.min(100, t));
   }
 
   private refresh(view: FireplaceView, force = false): void {
     try {
       const C = this.platform.Characteristic;
-      const recovered = force || (view.reachable && this.lastReachable === false);
-      if (!view.reachable && !view.busy && view.known && this.lastReachable !== false) {
-        const error = new this.platform.api.hap.HapStatusError(this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-        this.main.updateCharacteristic(C.Active, error);
-      }
+      const recovered = force || (view.reachable && this.lastReachable !== true);
+      const lost = !view.reachable && this.lastReachable !== false;
       this.lastReachable = view.reachable;
+      this.refreshAlert(this.alertService, view.alert, view.reachable, recovered, lost);
+      this.refreshAlert(this.leftOnService, view.leftOnAlert, view.reachable, recovered, lost);
+      if (this.lockService) {
+        this.set(this.lockService, C.On, this.locked, recovered);
+      }
+      if (!view.reachable) {
+        if (lost || force) {
+          this.main.updateCharacteristic(C.Active, this.notReachable());
+        }
+        return;
+      }
       this.set(this.main, C.Active, view.power === 'off' ? C.Active.INACTIVE : C.Active.ACTIVE, recovered);
       this.set(this.main, C.RotationSpeed, view.flamePercent, recovered);
       if (this.config.tileType === 'heater') {
         this.set(this.main, C.CurrentHeaterCoolerState, this.heaterState(view), recovered);
-        if (view.roomTemperature !== undefined) {
-          this.set(this.main, C.CurrentTemperature, this.temperature(view), recovered);
+        this.set(this.main, C.CurrentTemperature, this.temperature(view), recovered);
+        if (this.config.thermostatControl && view.targetTemperature !== undefined) {
+          this.set(this.main, C.HeatingThresholdTemperature, clampTarget(view.targetTemperature), recovered);
         }
       }
       if (this.boostService) {
         this.set(this.boostService, C.On, view.aux, recovered);
-      }
-      if (this.alertService) {
-        if (this.config.alertSensor === 'contact') {
-          this.set(this.alertService, C.ContactSensorState,
-            view.alert ? C.ContactSensorState.CONTACT_NOT_DETECTED : C.ContactSensorState.CONTACT_DETECTED, recovered);
-        } else {
-          this.set(this.alertService, C.LeakDetected, view.alert ? C.LeakDetected.LEAK_DETECTED : C.LeakDetected.LEAK_NOT_DETECTED, recovered);
-        }
-      }
-      if (this.leftOnService) {
-        if (this.config.alertSensor === 'contact') {
-          this.set(this.leftOnService, C.ContactSensorState,
-            view.leftOnAlert ? C.ContactSensorState.CONTACT_NOT_DETECTED : C.ContactSensorState.CONTACT_DETECTED, recovered);
-        } else {
-          this.set(this.leftOnService, C.LeakDetected, view.leftOnAlert ? C.LeakDetected.LEAK_DETECTED : C.LeakDetected.LEAK_NOT_DETECTED, recovered);
-        }
-      }
-      if (this.lockService) {
-        this.set(this.lockService, C.On, this.locked, recovered);
-      }
-      if (this.config.tileType === 'heater' && this.config.thermostatControl && view.targetTemperature !== undefined) {
-        this.set(this.main, C.HeatingThresholdTemperature, clampTarget(view.targetTemperature), recovered);
       }
     } catch (err) {
       this.log.error(`Internal error updating HomeKit: ${String(err)}`);
     }
   }
 
-  private set(service: Service, type: CharacteristicType, value: CharacteristicValue, force: boolean): void {
+  private refreshAlert(service: Service | undefined, raised: boolean, reachable: boolean, recovered: boolean, lost: boolean): void {
+    if (!service) {
+      return;
+    }
+    const C = this.platform.Characteristic;
+    const type = this.config.alertSensor === 'contact' ? C.ContactSensorState : C.LeakDetected;
+    if (raised || reachable) {
+      // For both sensor types 1 is the alert: contact not detected, leak detected.
+      this.set(service, type, raised ? 1 : 0, recovered);
+    } else if (lost || service.getCharacteristic(type).value === 1) {
+      service.updateCharacteristic(type, this.notReachable());
+    }
+  }
+
+  private set(service: Service, type: CharacteristicType, value: CharacteristicValue | undefined, force: boolean): void {
+    if (value === undefined) {
+      return;
+    }
     const characteristic = service.getCharacteristic(type);
     if (force || characteristic.value !== value) {
       characteristic.updateValue(value);
